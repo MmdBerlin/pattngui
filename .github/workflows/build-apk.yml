@@ -1,0 +1,289 @@
+# Place this file in your repository as:  .github/workflows/build-apk.yml
+#
+# Use:  upload PattNG-ZedUI.zip (or any zip made the same way) to the repository root and commit.
+#       The push starts a build; the only output is one APK, under the run's "Artifacts" as `apk`.
+#       You can also run it by hand (Actions -> Build APK from zip -> Run workflow).
+#
+# Signing: add these repository secrets to keep one signing key (needed for in-place updates of the app):
+#   APP_KEYSTORE_BASE64, APP_KEYSTORE_PASSWORD, APP_KEYSTORE_ALIAS, APP_KEY_PASSWORD
+# Without them a one-off key is generated for the build; the APK installs, but a later build signed with a
+# different key cannot be installed over it (uninstall first).
+
+name: Build APK from zip
+
+on:
+  push:
+    paths:
+      - '**.zip'
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Zip to build (path in the repo). Empty = the zip changed by the latest commit, else the first zip found.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NDK_VERSION: '30.0.16248370'
+      RUST_TOOLCHAIN: 'stable'
+      GO_VERSION: '1.26'
+
+    steps:
+    - name: Checkout (only to read the zip)
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Find and unpack the source zip
+      env:
+        ZIP_INPUT: ${{ inputs.zip_path }}
+      run: |
+        set -euo pipefail
+        Z="$ZIP_INPUT"
+        if [ -z "$Z" ]; then
+          Z=$(git log -1 --name-only --diff-filter=AM --pretty=format: -- '*.zip' | grep -i '\.zip$' | head -n1 || true)
+        fi
+        if [ -z "$Z" ]; then
+          Z=$(git ls-files '*.zip' | head -n1 || true)
+        fi
+        if [ -z "$Z" ] || [ ! -f "$Z" ]; then
+          echo "::error::No source zip found in the repository."
+          exit 1
+        fi
+        echo "Building from: $Z"
+        rm -rf "$RUNNER_TEMP/src" proj
+        mkdir -p "$RUNNER_TEMP/src"
+        unzip -q "$Z" -d "$RUNNER_TEMP/src"
+        # The project root is the folder that holds V2rayNG/ (the zip may or may not have a top folder).
+        G=$(find "$RUNNER_TEMP/src" -maxdepth 4 -type f -path '*/V2rayNG/gradlew' | head -n1 || true)
+        if [ -z "$G" ]; then
+          echo "::error::V2rayNG/gradlew not found in $Z - is this a PattNG source zip?"
+          exit 1
+        fi
+        ROOT=$(dirname "$(dirname "$G")")
+        mv "$ROOT" proj
+        test -f proj/submodules.lock || { echo "::error::submodules.lock is missing from the zip."; exit 1; }
+
+    - name: Fetch the pinned submodules
+      working-directory: proj
+      run: |
+        set -euo pipefail
+        while read -r path url sha; do
+          case "$path" in ''|'#'*) continue ;; esac
+          echo "== $path @ $sha"
+          rm -rf "$path"
+          git clone --quiet "$url" "$path"
+          git -C "$path" checkout --quiet "$sha"
+          git -C "$path" submodule update --init --recursive --quiet
+        done < submodules.lock
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v4
+      with:
+        log-accepted-android-sdk-licenses: false
+        cmdline-tools-version: '14742923'
+        packages: 'platforms;android-37.1 build-tools;37.0.0 platform-tools'
+
+    - name: Install NDK
+      run: |
+        echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+          --channel=0 \
+          --install "ndk;$NDK_VERSION"
+        echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> $GITHUB_ENV
+
+    # ---- libhevtun
+    - name: Restore cached libhevtun
+      id: cache-libhevtun-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-hevtun.sh') }}
+
+    - name: Build libhevtun
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      working-directory: proj
+      run: bash compile-hevtun.sh
+
+    - name: Save libhevtun
+      if: steps.cache-libhevtun-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs
+        key: libhevtun-${{ runner.os }}-${{ env.NDK_HOME }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-hevtun.sh') }}
+
+    # ---- libaether (Rust)
+    - name: Install Rust
+      id: rust-toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: ${{ env.RUST_TOOLCHAIN }}
+        targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+    - name: Restore cached libaether
+      id: cache-libaether-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-aether
+        key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-aether.sh') }}
+
+    - name: Build libaether
+      if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
+      working-directory: proj
+      run: bash compile-aether.sh
+
+    - name: Save libaether
+      if: steps.cache-libaether-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-aether
+        key: libaether-${{ runner.os }}-${{ env.NDK_HOME }}-${{ steps.rust-toolchain.outputs.cachekey }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-aether.sh') }}
+
+    # ---- Psiphon client and pluggable transport (Go)
+    - name: Install Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ env.GO_VERSION }}
+        cache: false
+
+    - name: Restore cached Psiphon client
+      id: cache-psiphon-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-psiphon
+        key: psiphon-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-psiphon.sh') }}
+
+    - name: Build the Psiphon client
+      if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
+      working-directory: proj
+      run: bash compile-psiphon.sh
+
+    - name: Save the Psiphon client
+      if: steps.cache-psiphon-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-psiphon
+        key: psiphon-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-psiphon.sh') }}
+
+    - name: Restore cached pluggable transport
+      id: cache-pt-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-pt
+        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-pt.sh') }}
+
+    - name: Build the pluggable transport
+      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
+      working-directory: proj
+      run: bash compile-pt.sh
+
+    - name: Save the pluggable transport
+      if: steps.cache-pt-restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ github.workspace }}/proj/libs-pt
+        key: pt-${{ runner.os }}-${{ env.GO_VERSION }}-${{ hashFiles('proj/submodules.lock') }}-${{ hashFiles('proj/compile-pt.sh') }}
+
+    - name: Stage the native libraries
+      working-directory: proj
+      run: |
+        set -euo pipefail
+        cp -r libs V2rayNG/app
+        cp -r libs-aether/. V2rayNG/app/libs/
+        cp -r libs-psiphon/. V2rayNG/app/libs/
+        cp -r libs-pt/. V2rayNG/app/libs/
+
+    - name: Fetch the Psiphon server list
+      working-directory: proj
+      run: bash fetch-psiphon-servers.sh
+
+    - name: Find the AndroidLibXrayLite release tag
+      working-directory: proj/AndroidLibXrayLite
+      run: |
+        # The aar comes from the release of this exact tag, so the pinned commit has to be a tagged release.
+        if ! CURRENT_TAG=$(git describe --tags --exact-match 2>/dev/null); then
+          echo "::error::AndroidLibXrayLite is at $(git rev-parse --short HEAD), which is not a tagged release, so there is no aar that matches it."
+          exit 1
+        fi
+        echo "AndroidLibXrayLite tag: $CURRENT_TAG"
+        echo "CURRENT_TAG=$CURRENT_TAG" >> $GITHUB_ENV
+
+    - name: Download libv2ray
+      uses: robinraju/release-downloader@v1.13
+      with:
+        repository: 'patterniha/AndroidLibXrayLite'
+        tag: ${{ env.CURRENT_TAG }}
+        fileName: 'libv2ray.aar'
+        out-file-path: proj/V2rayNG/app/libs/
+
+    - name: Setup Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '21'
+
+    - name: Build the release APK
+      working-directory: proj/V2rayNG
+      env:
+        KS_B64: ${{ secrets.APP_KEYSTORE_BASE64 }}
+        KS_PASS: ${{ secrets.APP_KEYSTORE_PASSWORD }}
+        KS_ALIAS: ${{ secrets.APP_KEYSTORE_ALIAS }}
+        KEY_PASS: ${{ secrets.APP_KEY_PASSWORD }}
+      run: |
+        set -euo pipefail
+        if [ -n "$KS_B64" ]; then
+          echo "Signing with the key from the repository secrets."
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+        else
+          echo "::warning::No signing secrets set: using a one-off key. A later build cannot update this APK in place."
+          KS_PASS=$(openssl rand -hex 16); KEY_PASS="$KS_PASS"; KS_ALIAS=oneoff
+          keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -alias "$KS_ALIAS" \
+            -keyalg RSA -keysize 4096 -validity 10000 -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+            -dname "CN=PattNG Zed build" >/dev/null 2>&1
+        fi
+        echo "sdk.dir=${ANDROID_HOME}" > local.properties
+        chmod 755 gradlew
+        ./gradlew assemblePlaystoreRelease \
+          -PNDK_VERSION="$NDK_VERSION" \
+          -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.jks" \
+          -Pandroid.injected.signing.store.password="$KS_PASS" \
+          -Pandroid.injected.signing.key.alias="$KS_ALIAS" \
+          -Pandroid.injected.signing.key.password="$KEY_PASS"
+
+    - name: Pick the APK and check its native libraries
+      run: |
+        set -euo pipefail
+        APK=$(find proj/V2rayNG/app/build/outputs/apk -type f -name '*universal*.apk' | head -n1)
+        if [ -z "$APK" ]; then
+          echo "::error::No universal APK was produced."
+          find proj/V2rayNG/app/build/outputs -name '*.apk' || true
+          exit 1
+        fi
+        entries=$(unzip -Z1 "$APK" | grep '^lib/' || true)
+        for abi in arm64-v8a armeabi-v7a x86_64; do
+          echo "$entries" | grep -q "^lib/$abi/" || continue
+          for lib in libaether.so libpsiphon-tunnel-core.so liblyrebird.so; do
+            echo "$entries" | grep -qx "lib/$abi/$lib" || { echo "::error::$abi lacks $lib"; exit 1; }
+          done
+        done
+        mkdir -p out
+        cp "$APK" "out/PattNG-ZedUI.apk"
+        ls -la out
+
+    - name: Upload the APK (the only output)
+      uses: actions/upload-artifact@v7
+      with:
+        name: apk
+        path: out/PattNG-ZedUI.apk
+        if-no-files-found: error
+        retention-days: 30
